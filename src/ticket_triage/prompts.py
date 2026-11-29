@@ -34,13 +34,13 @@ def load_prompt(name: str, version: str, prompts_dir: Path = PROMPTS_DIR) -> Pro
     if not path.exists():
         available = sorted(p.stem for p in (prompts_dir / name).glob("*.md"))
         raise FileNotFoundError(f"No prompt {name}/{version}. Available: {available}")
-    meta, text = _split_front_matter(path.read_text(encoding="utf-8"))
+    meta, text = split_front_matter(path.read_text(encoding="utf-8"))
     if meta.get("version", version) != version:
         raise ValueError(f"{path} says version {meta['version']!r} but is named {version!r}")
     return Prompt(name=name, version=version, text=text.strip(), meta=meta)
 
 
-def _split_front_matter(content: str) -> tuple[dict[str, str], str]:
+def split_front_matter(content: str) -> tuple[dict[str, str], str]:
     if not content.startswith("---"):
         return {}, content
     header, _, body = content[3:].partition("\n---")

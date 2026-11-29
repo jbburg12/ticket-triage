@@ -1,4 +1,5 @@
-"""Command line: `triage run`, `triage eval`, `triage label`, `triage agreement`."""
+"""Command line: run, eval, label, agreement, review-labels, second-opinion, retrieve and
+retrieval-eval."""
 
 import json
 import os
@@ -12,8 +13,10 @@ from dotenv import load_dotenv
 
 from ticket_triage import tracing
 from ticket_triage.config import (
+    DATA_DIR,
     DEFAULT_JUDGE_PROMPT,
     DEFAULT_MODEL,
+    DEFAULT_RETRIEVER,
     DEFAULT_TRIAGE_PROMPT,
     JUDGE_MODEL,
     RESULTS_DIR,
@@ -192,6 +195,89 @@ def label(model: Model = DEFAULT_MODEL, prompt_version: PromptVersion = DEFAULT_
     typer.echo("All done. Next: `uv run triage agreement`.")
 
 
+@app.command("review-labels")
+def review_labels(
+    labels_path: Annotated[
+        Path, typer.Option("--labels", exists=True, dir_okay=False, help="Labels file.")
+    ] = DATA_DIR / "retrieval_labels.jsonl",
+    sample: Annotated[
+        int | None,
+        typer.Option(
+            min=1,
+            help="Review only a random sample of N tickets, and estimate how many of all the "
+            "drafts are wrong.",
+        ),
+    ] = None,
+    seed: Annotated[
+        int, typer.Option(help="Which random sample. Keep it the same to resume a sample.")
+    ] = 0,
+    disputes: Annotated[
+        bool,
+        typer.Option(
+            help="Only settle the tickets where Sonnet disagrees with the draft "
+            "(run `triage second-opinion` first)."
+        ),
+    ] = False,
+) -> None:
+    """Review the drafted retrieval labels: pick articles blind, then compare with the draft."""
+    from ticket_triage.retrieval.kb import load_articles
+    from ticket_triage.retrieval.labels import load_labels, sample_ids
+    from ticket_triage.retrieval.review import run_disputes, run_review
+    from ticket_triage.retrieval.second_opinion import load_second_opinions
+
+    labels = load_labels(labels_path)
+    if disputes:
+        others = load_second_opinions(labels_path.with_name("retrieval_labels_sonnet.jsonl"))
+        if not others:
+            typer.echo("No Sonnet labels yet. Run `uv run triage second-opinion` first.", err=True)
+            raise typer.Exit(code=1)
+        run_disputes(labels, _all_tickets(), load_articles(), others, labels_path)
+        return
+    only = sample_ids(labels, sample, seed) if sample else None
+    run_review(labels, _all_tickets(), load_articles(), labels_path, only=only)
+
+
+@app.command("second-opinion")
+def second_opinion(
+    workers: Annotated[int, typer.Option(min=1, help="Parallel requests.")] = 4,
+) -> None:
+    """Have Sonnet label every ticket independently, then compare with the drafts (~$2)."""
+    _require_api_key()
+    from ticket_triage.retrieval.kb import load_articles
+    from ticket_triage.retrieval.labels import load_labels
+    from ticket_triage.retrieval.second_opinion import (
+        SECOND_OPINION_PATH,
+        compare,
+        load_second_opinions,
+        run_second_opinion,
+    )
+
+    tickets = list(_all_tickets().values())
+    new, failures = run_second_opinion(
+        tickets, load_articles(), path=SECOND_OPINION_PATH, workers=workers
+    )
+    tracing.flush()
+    cost = sum(o.cost_usd or 0 for o in new)
+    typer.echo(f"Labelled {len(new)} tickets for ${cost:.2f}. Saved to {SECOND_OPINION_PATH.name}.")
+    for ticket_id, f in failures:
+        typer.echo(f"  {ticket_id}: failed ({f.reason}: {f.detail}). Run again to retry.")
+
+    c = compare(load_labels(), load_second_opinions())
+    typer.echo(
+        f"\nSonnet agrees with the draft's primary articles on {c['agreed']} of {c['compared']} "
+        f"tickets (same related articles on {c['same_related']})."
+    )
+    if c["disputed"]:
+        typer.echo(f"Disputed: {', '.join(c['disputed'])}")
+        typer.echo("Settle them with `uv run triage review-labels --disputes`.")
+
+
+def _all_tickets():
+    from ticket_triage.evals.dataset import load_golden
+
+    return {t.id: t for p in (GOLDEN_PATH, DATA_DIR / "holdout.jsonl") for t in load_golden(p)}
+
+
 @app.command()
 def agreement(
     judge_prompt: Annotated[str, typer.Option(help="Version of prompts/judge/.")] = (
@@ -210,6 +296,113 @@ def agreement(
     _write(RESULTS_DIR / "agreement.json", json.dumps(result, ensure_ascii=False, indent=2))
     _write(RESULTS_DIR / "agreement.md", report)
     typer.echo(report)
+
+
+@app.command()
+def retrieve(
+    text: Annotated[str, typer.Argument(help="Ticket text, or '-' to read stdin.")] = "-",
+    config: Annotated[
+        str, typer.Option(help="Configuration, e.g. whole/dense-en or heading/bm25/rerank.")
+    ] = DEFAULT_RETRIEVER,
+    k: Annotated[int, typer.Option("-k", min=1, help="How many articles to show.")] = 5,
+) -> None:
+    """Search the knowledge base for one ticket and show the top articles. No API calls."""
+    from ticket_triage.retrieval.index import Config
+
+    cfg = Config.parse(config)
+    query = sys.stdin.read() if text == "-" else text
+    hits = _indexes([cfg]).retriever(cfg).search(query, k=k)
+    if not hits:
+        typer.echo("No article shares a word with the ticket.")
+    for h in hits:
+        snippet = " ".join(h.chunk.text.split()[:30])
+        typer.echo(f"{h.rank}. {h.article_id:32} {h.score:8.4f}  {h.chunk.heading}")
+        typer.echo(f"   {snippet}...\n")
+
+
+@app.command("retrieval-eval")
+def retrieval_eval(
+    dataset: Annotated[
+        list[Path] | None,
+        typer.Option(
+            exists=True,
+            dir_okay=False,
+            help="Tickets to score (repeatable: several are scored together). Default: the "
+            "golden set. Tune on golden; data/holdout.jsonl is the honest number.",
+        ),
+    ] = None,
+    config: Annotated[
+        list[str] | None,
+        typer.Option(help="Only these configurations (repeatable). Default: all 30."),
+    ] = None,
+    gate: Annotated[
+        bool,
+        typer.Option(
+            help="CI mode: score only the default configuration on all 55 tickets, and exit 1 "
+            "if it falls below the thresholds in retrieval/evaluate.py."
+        ),
+    ] = False,
+    save_history: Annotated[
+        bool, typer.Option(help="Also save to results/retrieval/history/.")
+    ] = False,
+) -> None:
+    """Score retrieval configurations against the frozen labels. Free: no API calls."""
+    from ticket_triage.evals.dataset import load_golden
+    from ticket_triage.retrieval.evaluate import (
+        check_retrieval_gates,
+        render_retrieval,
+        run_retrieval_eval,
+    )
+    from ticket_triage.retrieval.index import Config, all_configs
+    from ticket_triage.retrieval.labels import load_labels
+
+    if gate:
+        config = config or [DEFAULT_RETRIEVER]
+        dataset = dataset or [GOLDEN_PATH, DATA_DIR / "holdout.jsonl"]
+    configs = [Config.parse(c) for c in config] if config else all_configs()
+    labels = {lbl.ticket_id: lbl for lbl in load_labels()}
+    paths = dataset or [GOLDEN_PATH]
+    name = "+".join(p.stem for p in paths) + ("-gate" if gate else "")
+    tickets = [t for p in paths for t in load_golden(p)]
+    summary = run_retrieval_eval(tickets, labels, _indexes(configs), configs, dataset=name)
+    report = render_retrieval(summary)
+
+    out_dir = RESULTS_DIR / "retrieval"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    # Compact: the per-ticket results of 30 configurations add up.
+    payload = json.dumps(summary, ensure_ascii=False, separators=(",", ":"))
+    _write(out_dir / f"{name}.json", payload)
+    _write(out_dir / f"{name}.md", report)
+    if save_history:
+        (out_dir / "history").mkdir(exist_ok=True)
+        _write(out_dir / "history" / f"{summary['run_id']}.json", payload)
+    if summary_path := os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(summary_path, "a", encoding="utf-8") as f:
+            f.write(report)
+    typer.echo(report)
+    typer.echo(f"\nWrote {out_dir / name}.md", err=True)
+    if gate:
+        gates = check_retrieval_gates(summary)
+        for g in gates:
+            typer.echo(f"{'PASS' if g.passed else 'FAIL'}  {g.name}: {g.actual} ({g.required})")
+        if not all(g.passed for g in gates):
+            typer.echo("❌ A retrieval gate failed.", err=True)
+            raise typer.Exit(code=1)
+
+
+def _indexes(configs):
+    """Real models for whichever configurations need them (loaded lazily, cached on disk)."""
+    from ticket_triage.retrieval.dense import MODELS, FastEmbedder
+    from ticket_triage.retrieval.index import Indexes
+    from ticket_triage.retrieval.kb import load_articles
+    from ticket_triage.retrieval.rerank import FastReranker
+
+    needed = {c.model for c in configs if c.model}
+    return Indexes(
+        load_articles(),
+        {m: FastEmbedder(MODELS[m]) for m in needed},
+        FastReranker() if any(c.rerank for c in configs) else None,
+    )
 
 
 def _require_api_key() -> None:

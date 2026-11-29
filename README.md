@@ -113,6 +113,9 @@ Then fill in `.env`. You need an `ANTHROPIC_API_KEY` for anything that calls the
 | `uv run triage eval --model claude-opus-5-5 --repeats 3` | The model comparison run | about $3 |
 | `uv run triage label` | Grade the 12 outputs by hand (resumable) | < $0.01 |
 | `uv run triage agreement` | Judge vs your labels | a few cents |
+| `uv run triage retrieve "ticket text"` | Search the help center for one ticket (RAG phase 1) | free, local models |
+| `uv run triage retrieval-eval` | Score all 30 retrieval configurations; writes `results/retrieval/` | free, about 3–4 minutes |
+| `uv run triage review-labels` / `second-opinion` | Review the retrieval labels; get Sonnet's independent labels | free / about $2.50 |
 | `uv run python -m ticket_triage.ui` | Web UI at http://127.0.0.1:8000: a playground for single tickets, and a browser for saved eval runs | browsing free; each triage < $0.01 |
 
 The costs are estimates; the eval report shows the measured ones. API usage is billed separately from Claude subscription plans, so set a spend limit in the Claude Console.
@@ -134,6 +137,7 @@ The costs are estimates; the eval report shows the measured ones. API usage is b
   - any injection ticket fails the code-based check
   - any summary isn't in English (the regression `triage/v2` got away with)
 - The thresholds are in [`gates.py`](src/ticket_triage/evals/gates.py). They're set from `triage/v3`'s worst golden run minus a margin of about one ticket: tight enough to catch a real regression, loose enough not to fail on run-to-run noise. They need re-deriving whenever the default prompt, model or golden set changes.
+- [`retrieval.yml`](.github/workflows/retrieval.yml) runs `triage retrieval-eval --gate` on PRs that touch the help center, the retrieval labels, the tickets or the retrieval code. It's free and needs no secrets: the models run locally and are cached between runs. It fails if the default configuration drops below Hit@5 0.87, Recall@5 0.82 or MRR 0.71 on all 55 tickets.
 - The Opus comparison is a manual "Run workflow" with a model choice.
 - To enable the eval job, add `ANTHROPIC_API_KEY` as a repository secret. Optionally add `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY` and `LANGFUSE_BASE_URL` to trace CI runs. Fork PRs skip the eval with a notice.
 
@@ -305,6 +309,14 @@ Opus 5.5 got every held-out ticket right (100% category and priority), against H
 - **Summaries for tickets with three or more issues** sometimes exceed 200 characters and fail validation (h11, 1 of 3).
 - **Vague or confused tickets** get a confident answer that may not match the label, for example "can't do anything" or "I thought this was supposed to be free?" (h21, h24). These are genuinely ambiguous: Opus matched my labels, Haiku didn't.
 - **The judge is at its ceiling.** Both models pass 100% on this dataset, so it can't currently tell a good reply from a better one. It needs harder cases.
+
+### RAG phase 1: retrieval
+
+The tickets now come from a fictional product, [Fernwork](PRODUCT.md), with a 49-article help center in [`kb/`](kb/). Phase 1 measures retrieval on its own, before any model writes an answer from what was found: 3 chunkings × 5 searches × reranker on or off, scored against hand-checked labels. The spec, the hypotheses written down before running and the results are in [SPEC-retrieval.md](SPEC-retrieval.md) §15. In short:
+
+- **On the held-out set, the configuration chosen on golden fell from first to 15th of 30** (MRR 0.77 → 0.69). With 30 tickets, the ranking is mostly noise.
+- **The multilingual embedding model was the only change with a large, clear effect:** non-English MRR went from 0.67 to 0.93.
+- **Hybrid search and the reranker weren't free wins.** Hybrid was dragged down wherever keyword search was weak. The English reranker hurt non-English tickets and added about a second per ticket.
 
 ### What I'd do next
 
