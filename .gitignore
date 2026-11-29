@@ -21,3 +21,6 @@ wheels/
 
 # JetBrains IDE settings
 .idea/
+
+# Downloaded embedding models and cached embeddings
+.cache/

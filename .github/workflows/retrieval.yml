@@ -1,0 +1,39 @@
+name: retrieval
+
+# The retrieval eval (SPEC-retrieval.md §9). Free and deterministic: local models, no API
+# calls, no secrets, so it can run on every PR that could change retrieval results.
+on:
+  pull_request:
+    paths:
+      - "kb/**" # the articles
+      - "data/retrieval_labels.jsonl" # the answer key
+      - "data/golden.jsonl" # the tickets
+      - "data/holdout.jsonl"
+      - "src/ticket_triage/retrieval/**" # chunking, search, scoring
+      - "src/ticket_triage/cli.py" # `triage retrieval-eval`, which CI runs
+      - "pyproject.toml" # fastembed and onnxruntime versions
+      - "uv.lock"
+      - ".github/workflows/retrieval.yml" # this workflow
+  workflow_dispatch:
+
+jobs:
+  retrieval:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      # The models (~400 MB) are downloaded once and cached. The key names every model the
+      # gated configuration uses, so changing a model downloads the new one.
+      - uses: actions/cache@v4
+        with:
+          path: .cache/fastembed
+          key: fastembed-${{ hashFiles('src/ticket_triage/retrieval/dense.py', 'src/ticket_triage/retrieval/rerank.py') }}
+      - run: uv sync --locked
+      - name: Retrieval eval (gated configuration, all 55 tickets)
+        run: uv run triage retrieval-eval --gate
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: retrieval-results
+          path: results/retrieval/*.md
