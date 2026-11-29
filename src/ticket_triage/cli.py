@@ -1,4 +1,4 @@
-"""Command line: `triage run`, `triage eval`, `triage label`, `triage agreement`."""
+"""Command line: run, eval, label, agreement, review-labels and second-opinion."""
 
 import json
 import os
@@ -12,6 +12,7 @@ from dotenv import load_dotenv
 
 from ticket_triage import tracing
 from ticket_triage.config import (
+    DATA_DIR,
     DEFAULT_JUDGE_PROMPT,
     DEFAULT_MODEL,
     DEFAULT_TRIAGE_PROMPT,
@@ -190,6 +191,89 @@ def label(model: Model = DEFAULT_MODEL, prompt_version: PromptVersion = DEFAULT_
         typer.echo("Saved.\n")
     tracing.flush()
     typer.echo("All done. Next: `uv run triage agreement`.")
+
+
+@app.command("review-labels")
+def review_labels(
+    labels_path: Annotated[
+        Path, typer.Option("--labels", exists=True, dir_okay=False, help="Labels file.")
+    ] = DATA_DIR / "retrieval_labels.jsonl",
+    sample: Annotated[
+        int | None,
+        typer.Option(
+            min=1,
+            help="Review only a random sample of N tickets, and estimate how many of all the "
+            "drafts are wrong.",
+        ),
+    ] = None,
+    seed: Annotated[
+        int, typer.Option(help="Which random sample. Keep it the same to resume a sample.")
+    ] = 0,
+    disputes: Annotated[
+        bool,
+        typer.Option(
+            help="Only settle the tickets where Sonnet disagrees with the draft "
+            "(run `triage second-opinion` first)."
+        ),
+    ] = False,
+) -> None:
+    """Review the drafted retrieval labels: pick articles blind, then compare with the draft."""
+    from ticket_triage.retrieval.kb import load_articles
+    from ticket_triage.retrieval.labels import load_labels, sample_ids
+    from ticket_triage.retrieval.review import run_disputes, run_review
+    from ticket_triage.retrieval.second_opinion import load_second_opinions
+
+    labels = load_labels(labels_path)
+    if disputes:
+        others = load_second_opinions(labels_path.with_name("retrieval_labels_sonnet.jsonl"))
+        if not others:
+            typer.echo("No Sonnet labels yet. Run `uv run triage second-opinion` first.", err=True)
+            raise typer.Exit(code=1)
+        run_disputes(labels, _all_tickets(), load_articles(), others, labels_path)
+        return
+    only = sample_ids(labels, sample, seed) if sample else None
+    run_review(labels, _all_tickets(), load_articles(), labels_path, only=only)
+
+
+@app.command("second-opinion")
+def second_opinion(
+    workers: Annotated[int, typer.Option(min=1, help="Parallel requests.")] = 4,
+) -> None:
+    """Have Sonnet label every ticket independently, then compare with the drafts (~$2)."""
+    _require_api_key()
+    from ticket_triage.retrieval.kb import load_articles
+    from ticket_triage.retrieval.labels import load_labels
+    from ticket_triage.retrieval.second_opinion import (
+        SECOND_OPINION_PATH,
+        compare,
+        load_second_opinions,
+        run_second_opinion,
+    )
+
+    tickets = list(_all_tickets().values())
+    new, failures = run_second_opinion(
+        tickets, load_articles(), path=SECOND_OPINION_PATH, workers=workers
+    )
+    tracing.flush()
+    cost = sum(o.cost_usd or 0 for o in new)
+    typer.echo(f"Labelled {len(new)} tickets for ${cost:.2f}. Saved to {SECOND_OPINION_PATH.name}.")
+    for ticket_id, f in failures:
+        typer.echo(f"  {ticket_id}: failed ({f.reason}: {f.detail}). Run again to retry.")
+
+    c = compare(load_labels(), load_second_opinions())
+    typer.echo(
+        f"\nSonnet agrees with the draft's primary articles on {c['agreed']} of {c['compared']} "
+        f"tickets (same related articles on {c['same_related']})."
+    )
+    if c["disputed"]:
+        typer.echo(f"Disputed: {', '.join(c['disputed'])}")
+        typer.echo("Settle them with `uv run triage review-labels --disputes`.")
+
+
+def _all_tickets():
+    from ticket_triage.evals.dataset import load_golden
+
+    return {t.id: t for p in (GOLDEN_PATH, DATA_DIR / "holdout.jsonl") for t in load_golden(p)}
 
 
 @app.command()

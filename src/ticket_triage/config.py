@@ -6,6 +6,7 @@ ROOT = Path(__file__).resolve().parents[2]
 PROMPTS_DIR = ROOT / "prompts"
 DATA_DIR = ROOT / "data"
 RESULTS_DIR = ROOT / "results"
+KB_DIR = ROOT / "kb"
 
 # Day-to-day model under test, the comparison model, and the fixed judge.
 DEFAULT_MODEL = "claude-haiku-5-5"
