@@ -484,8 +484,10 @@ def agreement(
     tracing.flush()
     report = render_agreement(result)
     RESULTS_DIR.mkdir(exist_ok=True)
-    _write(RESULTS_DIR / "agreement.json", json.dumps(result, ensure_ascii=False, indent=2))
-    _write(RESULTS_DIR / "agreement.md", report)
+    # judge/v4 has its own labels file, so its agreement gets its own report (v3's stays put).
+    name = "agreement" if judge_prompt == DEFAULT_JUDGE_PROMPT else f"agreement-{judge_prompt}"
+    _write(RESULTS_DIR / f"{name}.json", json.dumps(result, ensure_ascii=False, indent=2))
+    _write(RESULTS_DIR / f"{name}.md", report)
     typer.echo(report)
 
 
