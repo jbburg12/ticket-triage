@@ -358,6 +358,8 @@ def compare_arms(
         result["rewrite_cost_usd"] = round(rewriter.cost_usd, 4)
     report = render_comparison(result)
     name = "+".join(p.stem for p in paths) + (f"-x{repeats}" if repeats > 1 else "")
+    if model != DEFAULT_MODEL:  # e.g. Opus on the winning arm: don't overwrite the main run
+        name += f"-{model}"
     out_dir = RESULTS_DIR / "generation"
     out_dir.mkdir(parents=True, exist_ok=True)
     _write(out_dir / f"{name}.json", json.dumps(result, ensure_ascii=False, indent=1))

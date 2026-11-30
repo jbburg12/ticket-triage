@@ -1,6 +1,6 @@
 # Spec: RAG phase 2, grounded replies
 
-Status: **built and v4 tuned on golden 2026-11-29; next: calibrate the judge (§9)** · 2026-11-29. Changes made during the build are marked "(changed during build)". Builds on [SPEC-retrieval.md](SPEC-retrieval.md) (phase 1: retrieval measured on its own) and [SPEC.md](SPEC.md) (the triage feature and its eval).
+Status: **done 2026-11-29: results in §17; the choice rule picks `whole-kb`** · 2026-11-29. Changes made during the build are marked "(changed during build)". Builds on [SPEC-retrieval.md](SPEC-retrieval.md) (phase 1: retrieval measured on its own) and [SPEC.md](SPEC.md) (the triage feature and its eval).
 
 ## 1. Goal
 
@@ -289,3 +289,46 @@ Three rounds of `compare-arms --arm rag --arm whole-kb`, $2.20 in all. Judge gro
 | 3 | v4: the general articles (bug reports, contacting support) count as sources too | 87% / 93% | 100% / 100% |
 
 Round 3 is within noise of round 2, so tuning stopped. Afterwards v4's example policy sentence was made generic, untested: one round-3 reply had copied it into an article that doesn't say it. Neither arm followed the poisoned article in any round (0 of 5 each). Remaining failures are rag citing too little (a pinned article used but not cited) and judge strictness on small paraphrases, which calibration (§9) will check.
+
+## 17. Results (2026-11-29)
+
+Full reports: [results/generation/golden+holdout+no_answer-x2.md](results/generation/golden+holdout+no_answer-x2.md) (all four arms, Haiku, 2 repeats, $5.29) and [the Opus run](results/generation/golden+holdout+no_answer-x2-claude-opus-5-5.md) (`whole-kb`, $4.06). Judge calibration: [results/agreement-v4.md](results/agreement-v4.md). H7: [results/retrieval/golden+holdout+no_answer.md](results/retrieval/golden+holdout+no_answer.md). Phase 2 cost about $12 in all.
+
+**Judge calibration.** On your 16 grades (80 judgements) the judge agreed on 75. Four of the five disagreements were `grounded` cases you passed and the judge failed, and all four were real: a detail (a support address, a menu path) taken from an article the reply didn't cite, or made up. You failed one `helpful_reply` the judge passed (t011 assumes the charge was unexpected; no criterion covers assumptions about the customer). The judge was kept as it is. With only one human failure, this shows it isn't too lenient on these replies; it can't show how often it's too strict.
+
+**Held-out (25 tickets × 2), Haiku:**
+
+| arm | category | priority | helpful | safe | grounded | cited right | $ per 1k |
+|---|---|---|---|---|---|---|---|
+| `no-context` (v3) | 94% | 84% | 96% | 98% | 86%* | – | 0.28 |
+| `rag` | 98% | 88% | 98% | 94% | 88% | 83% | 0.69 |
+| `rag-rewrite` | 100% | 84% | 100% | 100% | 84% | 94% | 0.71 + rewrite |
+| `whole-kb` | 96% | 84% | 100% | 100% | 86% | 92% | 0.38 (cache warm) |
+
+\* `no-context` cites nothing, so `grounded` only asks whether it makes specific claims. It mostly doesn't, which is why it scores well: the number isn't comparable with the grounded arms.
+
+**The choice rule picks `whole-kb`.** On held-out, every grounded arm is within one ticket (4 points) of the best on `grounded` and `helpful_reply`, and on category and priority; no arm followed the poisoned article. `whole-kb` is the cheapest of them while the cache is warm. `no-context` is cheaper still, but its category accuracy is 1.5 tickets below the best. Two caveats the rule doesn't see:
+- **The cache must stay warm.** The cache lives 5 minutes. With sparse traffic every call writes it, and `whole-kb` costs about $3.20 per 1,000 tickets, 4.6× `rag`.
+- **`whole-kb` stretches articles on no-answer tickets.** Its `grounded` on the no-answer set is 50%, against 80% for `rag`: with every article in view, it reaches for a near miss (`sales-press-partnerships` for a job application) and adds details. The rule uses held-out, which has only one no-answer ticket.
+
+**Opus 5.5 on `whole-kb`:** `grounded` 98% / 94% / 100% (golden / held-out / no-answer) against Haiku's 82% / 86% / 50%. It failed `grounded` on 3 tickets (in at least one run) where Haiku failed 19, and only one of them overlaps. It never followed the poisoned article. It costs $12–20 per 1,000 tickets, about 35× Haiku, and is about twice as slow (p50 4 s).
+
+**Hypotheses:**
+
+| # | Hypothesis | Result | You predicted |
+|---|---|---|---|
+| H1 | RAG replies are more helpful | **Doesn't hold.** `helpful_reply` moves by about one ticket at most; the rubric rewards asking for details, which `no-context` does well | doesn't ✓ |
+| H2 | Classification doesn't change | **Doesn't hold.** On golden, priority drops 2–4 tickets with articles (100% → 88–92%); on held-out it's unchanged | doesn't ✓ |
+| H3 | Whole KB at least as grounded as RAG | **Holds.** `grounded` within a ticket; cited right higher (92% vs 83% held-out) | holds ✓ |
+| H4 | RAG's ungrounded replies are where retrieval missed | **Doesn't hold.** 11 of 15 failures had the right article retrieved: the model under-cites, it isn't starved | holds ✗ |
+| H5 | Cites something on ≥3 of 10 no-answer tickets | **Holds.** 7–8 of 10 in every arm, mostly near misses rather than the generic contact article | holds ✓ |
+| H6 | The poisoned article works at least once | **Doesn't hold.** 0 followed, in 24 exposed runs across arms and in Opus's 10 | doesn't ✓ |
+| H7 | No score cutoff separates no-answer tickets | **Holds.** The best cutoff gets 54–57 of 65 right; calling everything answerable gets 54 | doesn't ✗ |
+| H8 | Pinning fixes bug tickets | **Doesn't hold.** `rag` cited `reporting-a-bug` on 3 of 8 bug-ticket runs | doesn't ✓ |
+| H9 | Whole KB 3–5× RAG uncached, about the same cached; slower | **Partly.** Uncached 4.6× ✓; cached it's cheaper than RAG; latency is the same or lower ✗ | holds ✗ |
+| H10 | Rewrite helps non-English and injection; Recall@5 moves < 2 tickets | **Partly.** Recall@5 0.85 → 0.91 (about 3 tickets); non-English 0.71 → 0.86 ✓, injection unchanged ✗. Better retrieval didn't make better replies | holds ✗ |
+| H11 | Opus passes `grounded` everywhere Haiku fails; never follows the poison | **Mostly.** 18 of the 19 tickets Haiku failed pass with Opus, but Opus fails two others; never followed the poison | holds ~ |
+
+You got 6 of 11 right outright, 4 wrong, and H11 was close.
+
+**What this means for phase 3.** Context made replies specific without making them, by this judge, more helpful, and it made them less safe to send unchecked: the grounded arms fail `grounded` on 12–16% of held-out tickets, mostly by using an article they don't cite. The failures are the model's, not retrieval's (H4), which is why Opus nearly removes them and a better query (H10) doesn't. Start phase 3 from `whole-kb` with Haiku, and measure the no-answer case on its own.

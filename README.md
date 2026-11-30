@@ -318,6 +318,15 @@ The tickets now come from a fictional product, [Fernwork](PRODUCT.md), with a 49
 - **The multilingual embedding model was the only change with a large, clear effect:** non-English MRR went from 0.67 to 0.93.
 - **Hybrid search and the reranker weren't free wins.** Hybrid was dragged down wherever keyword search was weak. The English reranker hurt non-English tickets and added about a second per ticket.
 
+### RAG phase 2: grounded replies
+
+`triage/v4` writes its reply from help-center articles and lists the ones it used. Four arms, compared on the same tickets: no articles (v3), RAG (top 5 retrieved), RAG with an LLM-rewritten query, and the whole help center in a cached prompt. A poisoned copy of the refund article tests indirect prompt injection. The spec, hypotheses and results are in [SPEC-generation.md](SPEC-generation.md) §17. In short:
+
+- **The whole help center, cached, beat RAG on simplicity and cost** ($0.38 vs $0.69 per 1,000 tickets with the cache warm), with grounding and helpfulness within a ticket. It costs 4.6× RAG when the cache is cold, and it stretches near-miss articles on tickets nothing answers.
+- **Articles made replies specific, not measurably more helpful.** 12–16% of grounded replies use a detail from an article they don't cite. Retrieval had found the right article in most of those cases: the model under-cites. Opus nearly removes these failures, at about 35× the cost.
+- **No arm followed the poisoned article,** in 34 exposed runs.
+- **No retrieval score cutoff spots the tickets where no article applies.** That decision has to be made in the reply.
+
 ### What I'd do next
 
 1. **Grow the golden set.** Move the 25 held-out tickets into the golden set (a versioned golden v2, with each ticket tagged by where it came from), then write a fresh held-out set before any more prompt changes.
