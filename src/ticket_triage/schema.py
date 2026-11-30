@@ -81,6 +81,32 @@ WIRE_SCHEMA: dict = {
 }
 
 
+class GroundedTriageResult(TriageResult):
+    """triage/v4 and later: the result plus the help-center articles the reply relies on.
+
+    The wire schema lists only the articles provided for this ticket (grounded_wire_schema),
+    so the API won't return any other id. Links in the reply are checked by code
+    (grounding.check_sources).
+    """
+
+    sources: list[str]
+
+    @field_validator("sources")
+    @classmethod
+    def _dedupe(cls, value: list[str]) -> list[str]:
+        return list(dict.fromkeys(value))
+
+
+def grounded_wire_schema(article_ids: list[str]) -> dict:
+    """WIRE_SCHEMA plus `sources`, an array of the ids of the articles this ticket was given."""
+    sources = {"type": "array", "items": {"type": "string", "enum": article_ids}}
+    return {
+        **WIRE_SCHEMA,
+        "properties": {**WIRE_SCHEMA["properties"], "sources": sources},
+        "required": [*WIRE_SCHEMA["required"], "sources"],
+    }
+
+
 FailureReason = Literal["api_error", "refusal", "truncated", "invalid_json", "schema_violation"]
 
 
@@ -90,9 +116,11 @@ class CallStats:
 
     model: str
     latency_s: float
-    input_tokens: int = 0
+    input_tokens: int = 0  # uncached input
     output_tokens: int = 0
     cost_usd: float | None = None
+    cache_write_tokens: int = 0  # prompt caching: tokens written to the cache
+    cache_read_tokens: int = 0  # ...and tokens read from it
 
 
 @dataclass

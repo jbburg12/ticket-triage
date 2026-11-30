@@ -79,9 +79,14 @@ def run_retrieval_eval(
     indexes: Indexes,
     configs: list[Config],
     dataset: str = "golden",
+    queries: dict[str, str] | None = None,
 ) -> dict:
+    """Score configurations. `queries` replaces a ticket's text as its search query (phase 2's
+    rewrite). Tickets without a label have no right article (data/no_answer.jsonl)."""
     started = datetime.now(UTC)
-    build_s = _build_all(indexes, configs, [t.text for t in tickets])
+    labels = {t.id: labels.get(t.id) or RetrievalLabel(ticket_id=t.id, primary=[]) for t in tickets}
+    query = {t.id: (queries or {}).get(t.id, t.text) for t in tickets}
+    build_s = _build_all(indexes, configs, list(query.values()))
 
     results = []
     for config in configs:
@@ -89,7 +94,7 @@ def run_retrieval_eval(
         rows = []
         for ticket in tickets:
             label = labels[ticket.id]
-            hits = retriever.search(ticket.text, k=DEPTH)
+            hits = retriever.search(query[ticket.id], k=DEPTH)
             ranked = [h.article_id for h in hits]
             row = {
                 "ticket_id": ticket.id,
@@ -114,7 +119,7 @@ def run_retrieval_eval(
         latencies = []
         for ticket in tickets:
             t0 = time.perf_counter()
-            retriever.search(ticket.text, k=DEPTH)
+            retriever.search(query[ticket.id], k=DEPTH)
             latencies.append(time.perf_counter() - t0)
         scored = [r for r in rows if "metrics" in r]
         results.append(
@@ -142,6 +147,37 @@ def run_retrieval_eval(
         "index": _index_stats(indexes, configs, build_s),
         "model_ms": _model_ms(indexes, configs, [t.text for t in tickets]),
         "results": results,
+        "no_answer_separation": {
+            r["config"]: sep for r in results if (sep := _separation(r["tickets"]))
+        },
+        "rewritten": bool(queries),
+    }
+
+
+def _separation(rows: list[dict]) -> dict | None:
+    """Phase 1's H7: can a top-1 score cutoff tell "no article applies" from the rest?
+
+    The rule "no answer if the best score is below the cutoff" is tried at every cutoff;
+    `best_correct` is how many tickets the best one classifies right. Scores are on each
+    configuration's own scale, so cutoffs don't carry across configurations.
+    """
+    top = {r["ticket_id"]: (r["top"][0]["score"] if r["top"] else float("-inf")) for r in rows}
+    none = [top[r["ticket_id"]] for r in rows if not r["primary"]]
+    some = [top[r["ticket_id"]] for r in rows if r["primary"]]
+    if len(none) < 2 or not some:
+        return None
+    cutoffs = sorted(set(none + some)) + [float("inf")]
+    best = max(sum(s < c for s in none) + sum(s >= c for s in some) for c in cutoffs)
+    return {
+        "n_none": len(none),
+        "n_some": len(some),
+        "none_median": statistics.median(none),
+        "none_max": max(none),
+        "some_median": statistics.median(some),
+        # Answerable tickets that score at or below the best-scoring no-answer ticket: what a
+        # cutoff that catches every no-answer ticket would also throw away.
+        "some_below_none_max": sum(s <= max(none) for s in some),
+        "best_correct": best,
     }
 
 
@@ -311,6 +347,31 @@ def render_retrieval(summary: dict) -> str:
             if t["ticket_id"] in summary["no_answer"]:
                 tops = ", ".join(f"{h['article_id']} ({h['score']:.3g})" for h in t["top"][:3])
                 out.append(f"- {t['ticket_id']}: {tops or 'nothing'}")
+
+    if sep := summary.get("no_answer_separation"):
+        any_sep = next(iter(sep.values()))
+        out += [
+            "",
+            "## Can a score cutoff spot the no-answer tickets? (H7)",
+            "",
+            f"{any_sep['n_none']} tickets have no right article, {any_sep['n_some']} have one. "
+            "Top-1 scores are on each configuration's own scale. 'Lost' is how many answerable "
+            "tickets score no higher than the best-scoring no-answer ticket, so a cutoff that "
+            "catches every no-answer ticket would wrongly drop them.",
+            "",
+            "| Configuration | No-answer median / max | Answerable median | Lost "
+            "| Best cutoff gets right |",
+            "|---|---|---|---|---|",
+        ]
+        for r in res:
+            s = sep.get(r["config"])
+            if s:
+                total = s["n_none"] + s["n_some"]
+                out.append(
+                    f"| `{r['config']}` | {s['none_median']:.3g} / {s['none_max']:.3g} | "
+                    f"{s['some_median']:.3g} | {s['some_below_none_max']} of {s['n_some']} | "
+                    f"{s['best_correct']} of {total} |"
+                )
 
     idx = summary["index"]
     out += [

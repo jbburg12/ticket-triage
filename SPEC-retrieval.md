@@ -250,6 +250,8 @@ Write these down first, then check them. Being wrong is the useful part.
 
 ## 14. What phase 2 looks like
 
+Now specified in full in [SPEC-generation.md](SPEC-generation.md). The outline below is what it started from.
+
 Feed the chosen retriever's top articles into a new `triage/v4` prompt that names Fernwork:
 
 - Replies may state a policy only if they cite a retrieved article.

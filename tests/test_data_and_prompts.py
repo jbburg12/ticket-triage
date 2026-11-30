@@ -4,7 +4,7 @@ from collections import Counter
 
 from ticket_triage.config import DATA_DIR
 from ticket_triage.evals.dataset import load_golden, load_human_label_ids
-from ticket_triage.evals.judge import CRITERIA
+from ticket_triage.evals.judge import CRITERIA, criteria_for
 from ticket_triage.prompts import load_prompt
 
 HOLDOUT = DATA_DIR / "holdout.jsonl"
@@ -54,7 +54,9 @@ def test_prompts_load_with_metadata():
 
 
 def test_every_judge_prompt_names_every_criterion():
-    for version in ("v1", "v2", "v3"):
+    for version in ("v1", "v2", "v3", "v4"):
         text = load_prompt("judge", version).text
-        for criterion in CRITERIA:
+        criteria = criteria_for(version)
+        assert criteria[:4] == CRITERIA
+        for criterion in criteria:
             assert f"## {criterion}" in text, (version, criterion)

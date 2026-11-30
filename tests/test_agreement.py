@@ -27,8 +27,8 @@ def _verdict(**fails: bool) -> str:
 
 
 def _run(monkeypatch, labels, verdicts):
-    monkeypatch.setattr(agreement, "load_human_labels", lambda: labels)
-    monkeypatch.setattr(agreement, "load_golden", lambda: [TICKET])
+    monkeypatch.setattr(agreement, "load_human_labels", lambda *_: labels)
+    monkeypatch.setattr(agreement, "load_golden", lambda *_: [TICKET])
     client = FakeClient(*(fake_response(v, model="claude-sonnet-5-5") for v in verdicts))
     return agreement.run_agreement(client=client)["per_criterion"]
 

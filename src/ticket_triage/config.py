@@ -30,9 +30,35 @@ PRICES_PER_MTOK: dict[str, tuple[float, float]] = {
 }
 
 
-def cost_usd(model: str, input_tokens: int, output_tokens: int) -> float | None:
-    """Cost of one request, or None if the model isn't in the price table."""
+# Prompt caching (phase 2's whole-KB arm). A cache write costs 1.25x the input price (5-minute
+# TTL); a cache read costs this much per million tokens: 0.1x for Haiku, 0.05x for Sonnet 5.5
+# and Opus 5.5. Source: Anthropic prompt caching docs, November 2026.
+CACHE_WRITE_FACTOR = 1.25
+CACHE_READ_PER_MTOK: dict[str, float] = {
+    "claude-haiku-5-5": 0.01,
+    "claude-sonnet-5-5": 0.10,
+    "claude-opus-5-5": 0.20,
+}
+
+
+def cost_usd(
+    model: str,
+    input_tokens: int,
+    output_tokens: int,
+    cache_write_tokens: int = 0,
+    cache_read_tokens: int = 0,
+) -> float | None:
+    """Cost of one request, or None if the model isn't in the price table.
+
+    `input_tokens` is the uncached input only, as the API reports it: cached tokens are
+    counted separately and priced as cache writes or reads.
+    """
     prices = PRICES_PER_MTOK.get(model)
     if prices is None:
         return None
-    return (input_tokens * prices[0] + output_tokens * prices[1]) / 1_000_000
+    return (
+        input_tokens * prices[0]
+        + cache_write_tokens * prices[0] * CACHE_WRITE_FACTOR
+        + cache_read_tokens * CACHE_READ_PER_MTOK.get(model, prices[0])
+        + output_tokens * prices[1]
+    ) / 1_000_000
