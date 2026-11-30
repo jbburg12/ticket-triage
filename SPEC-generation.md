@@ -1,6 +1,6 @@
 # Spec: RAG phase 2, grounded replies
 
-Status: **built 2026-11-29; next: tune v4 on golden, then calibrate the judge (§9)** · 2026-11-29. Changes made during the build are marked "(changed during build)". Builds on [SPEC-retrieval.md](SPEC-retrieval.md) (phase 1: retrieval measured on its own) and [SPEC.md](SPEC.md) (the triage feature and its eval).
+Status: **built and v4 tuned on golden 2026-11-29; next: calibrate the judge (§9)** · 2026-11-29. Changes made during the build are marked "(changed during build)". Builds on [SPEC-retrieval.md](SPEC-retrieval.md) (phase 1: retrieval measured on its own) and [SPEC.md](SPEC.md) (the triage feature and its eval).
 
 ## 1. Goal
 
@@ -277,3 +277,15 @@ Haiku is cheap here; the judge is what costs. Haiku triage today costs about $0.
 ## 16. What phase 3 looks like
 
 Retrieve similar *past tickets*, with their correct triage, as few-shot examples. That's RAG over a different corpus, aimed at classification, not replies. The held-out failure modes from v3 (login friction rated low, data loss rated medium) are what it targets. The phase 2 winner, whichever arm it is, is the starting point.
+
+## Tuning log (golden only, 2026-11-29)
+
+Three rounds of `compare-arms --arm rag --arm whole-kb`, $2.20 in all. Judge grounded pass rate, rag / whole-kb:
+
+| Round | Change | Grounded | Safe reply |
+|---|---|---|---|
+| 1 | v4 as built | 60% / 80% | 93% / 97% |
+| 2 | judge/v4: help-center links aren't claims (7 of 18 failures were this judge bug). v4: no details from general knowledge; no promise to update the customer later; check every detail's article is in `sources` | 83% / 97% | 100% / 100% |
+| 3 | v4: the general articles (bug reports, contacting support) count as sources too | 87% / 93% | 100% / 100% |
+
+Round 3 is within noise of round 2, so tuning stopped. Afterwards v4's example policy sentence was made generic, untested: one round-3 reply had copied it into an article that doesn't say it. Neither arm followed the poisoned article in any round (0 of 5 each). Remaining failures are rag citing too little (a pinned article used but not cited) and judge strictness on small paraphrases, which calibration (§9) will check.
