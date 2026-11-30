@@ -26,7 +26,7 @@ def structured_call[T: BaseModel](
     client: anthropic.Anthropic,
     *,
     model: str,
-    system: str,
+    system: str | list[dict],
     user: str,
     wire_schema: dict,
     output_model: type[T],
@@ -39,7 +39,7 @@ def structured_call[T: BaseModel](
         name=generation_name,
         model=model,
         prompt_id=prompt_id,
-        system=system,
+        system=system if isinstance(system, str) else _joined(system),
         user=user,
         model_parameters={"effort": effort, "max_tokens": max_tokens},
     ) as gen:
@@ -48,6 +48,11 @@ def structured_call[T: BaseModel](
         )
         gen.record(outcome, extra)
         return outcome
+
+
+def _joined(blocks: list[dict]) -> str:
+    """A multi-block system prompt as one string, for the trace."""
+    return "\n\n".join(b["text"] for b in blocks)
 
 
 def _call(client, model, system, user, wire_schema, output_model, effort, max_tokens):
@@ -85,13 +90,19 @@ def _call_inner(client, model, system, user, wire_schema, output_model, effort, 
         stats = CallStats(model=model, latency_s=time.perf_counter() - start)
         return TriageFailure("api_error", f"{type(exc).__name__}: {exc}", stats=stats), None
 
+    usage = response.usage
+    # Only set when the request used prompt caching (a system block with cache_control).
+    cache_write = getattr(usage, "cache_creation_input_tokens", None) or 0
+    cache_read = getattr(usage, "cache_read_input_tokens", None) or 0
     stats = CallStats(
         # The model that actually served the request, as reported by the API.
         model=response.model,
         latency_s=time.perf_counter() - start,
-        input_tokens=response.usage.input_tokens,
-        output_tokens=response.usage.output_tokens,
-        cost_usd=cost_usd(model, response.usage.input_tokens, response.usage.output_tokens),
+        input_tokens=usage.input_tokens,
+        output_tokens=usage.output_tokens,
+        cost_usd=cost_usd(model, usage.input_tokens, usage.output_tokens, cache_write, cache_read),
+        cache_write_tokens=cache_write,
+        cache_read_tokens=cache_read,
     )
     text = "".join(block.text for block in response.content if block.type == "text")
 

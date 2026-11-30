@@ -160,3 +160,18 @@ class Indexes:
             dense=self.dense(config.chunking, config.model) if config.model else None,
             reranker=self.reranker,
         )
+
+
+def real_indexes(configs: list[Config]) -> Indexes:
+    """Indexes with the real local models that these configurations need (loaded lazily,
+    vectors cached on disk). Tests build Indexes with fakes instead."""
+    from ticket_triage.retrieval.dense import FastEmbedder
+    from ticket_triage.retrieval.kb import load_articles
+    from ticket_triage.retrieval.rerank import FastReranker
+
+    needed = {c.model for c in configs if c.model}
+    return Indexes(
+        load_articles(),
+        {m: FastEmbedder(MODELS[m]) for m in needed},
+        FastReranker() if any(c.rerank for c in configs) else None,
+    )

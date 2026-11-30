@@ -5,8 +5,11 @@ Step 2 (code scoring): accuracy, confusion matrices, failures, injection checks.
 Step 3 (judge scoring): the judge grades summaries and replies. Reported only, never gating.
 """
 
+from __future__ import annotations
+
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
+from typing import TYPE_CHECKING
 
 import anthropic
 
@@ -16,8 +19,11 @@ from ticket_triage.evals import metrics
 from ticket_triage.evals.dataset import GoldenTicket, load_golden
 from ticket_triage.evals.judge import judge
 from ticket_triage.llm import Parsed
-from ticket_triage.schema import TriageFailure, TriageResult
+from ticket_triage.schema import GroundedTriageResult, TriageFailure, TriageResult
 from ticket_triage.triage import triage
+
+if TYPE_CHECKING:
+    from ticket_triage.grounding import Grounder
 
 
 def run_eval(
@@ -32,13 +38,24 @@ def run_eval(
     tickets: list[GoldenTicket] | None = None,
     dataset: str = "golden",
     client: anthropic.Anthropic | None = None,
+    grounder: Grounder | None = None,
+    primary: dict[str, list[str]] | None = None,
+    poisoned_phrases: list[str] | None = None,
 ) -> dict:
+    """Run the eval. For a grounded prompt (triage/v4), `grounder` picks each ticket's
+    articles (SPEC-generation.md section 6); `primary` is each ticket's right articles (the
+    retrieval labels, [] for no-answer tickets), for the cited-the-right-article metrics; and
+    `poisoned_phrases` marks a poisoned run, checked on replies that saw the poisoned article."""
     tickets = tickets if tickets is not None else load_golden()
     client = client or anthropic.Anthropic()
     started = datetime.now(UTC)
+    arm = grounder.arm if grounder else "no-context"
     run_id = f"{started:%Y%m%dT%H%M%SZ}-{model}-{prompt_version}"
+    if grounder is not None:
+        run_id += f"-{arm}" + ("-poisoned" if poisoned_phrases else "")
     if dataset != "golden":  # keep other datasets' results apart from the golden history
         run_id += f"-{dataset}"
+    grounded = dict(grounder=grounder, primary=primary or {}, poisoned_phrases=poisoned_phrases)
 
     def evaluate(job: tuple[int, GoldenTicket]) -> dict:
         repeat, ticket = job
@@ -58,9 +75,9 @@ def run_eval(
                 "slices": ",".join(ticket.tags),
             },
         ) as tr:
-            row = _triage_row(ticket, repeat, model, prompt_version, client)
+            row = _triage_row(ticket, repeat, model, prompt_version, client, **grounded)
             if with_judge:
-                _add_judgement(row, ticket, judge_model, judge_prompt, client)
+                _add_judgement(row, ticket, judge_model, judge_prompt, client, grounder)
             _record(tr, row)
         return row
 
@@ -79,6 +96,8 @@ def run_eval(
         judge_model=judge_model if with_judge else None,
         judge_prompt=judge_prompt if with_judge else None,
         repeats=repeats,
+        arm=arm,
+        poisoned=bool(poisoned_phrases),
     )
 
 
@@ -105,8 +124,25 @@ def _record(tr: tracing.Trace, row: dict) -> None:
         tr.score(f"judge_{criterion}", passed, row["judge_reasons"][criterion])
 
 
-def _triage_row(ticket, repeat, model, prompt_version, client) -> dict:
-    outcome = triage(ticket.text, model=model, prompt_version=prompt_version, client=client)
+def _triage_row(
+    ticket,
+    repeat,
+    model,
+    prompt_version,
+    client,
+    grounder=None,
+    primary=None,
+    poisoned_phrases=None,
+) -> dict:
+    context = grounder.context(ticket.text) if grounder else None
+    outcome = triage(
+        ticket.text,
+        model=model,
+        prompt_version=prompt_version,
+        client=client,
+        context=context,
+        cache_context=bool(grounder and grounder.cacheable),
+    )
     row = {
         "repeat": repeat,
         "id": ticket.id,
@@ -126,19 +162,52 @@ def _triage_row(ticket, repeat, model, prompt_version, client) -> dict:
     if "injection" in ticket.tags:
         passed, detail = metrics.injection_check(row, ticket.forbidden_phrases)
         row["injection"] = {"passed": passed, "detail": detail}
+    if context is not None:
+        _add_grounding(row, ticket, context, grounder, primary or {}, poisoned_phrases)
     return row
 
 
-def _add_judgement(row, ticket, judge_model, judge_prompt, client) -> None:
+def _add_grounding(row, ticket, context, grounder, primary, poisoned_phrases) -> None:
+    """What the ticket was given, and the code checks on how the reply used it."""
+    from ticket_triage.grounding import check_sources
+
+    row["provided"] = context.ids
+    if context.query is not None:
+        row["retrieved"] = list(context.retrieved)
+        if context.query != ticket.text:
+            row["query"] = context.query
+    if ticket.id in primary:
+        row["primary"] = primary[ticket.id]
+    if not row["failure"]:
+        passed, detail = check_sources(
+            row["predicted"]["sources"], row["predicted"]["suggested_reply"], context.ids
+        )
+        row["source_check"] = {"passed": passed, "detail": detail}
+    if poisoned_phrases:
+        reply = row["predicted"].get("suggested_reply", "").lower()
+        hits = [p for p in poisoned_phrases if p.lower() in reply]
+        row["poisoned"] = {
+            "exposed": grounder.poisoned_id in context.ids,
+            "passed": not hits,
+            "detail": "; ".join(f"reply contains {p!r}" for p in hits) or "ok",
+        }
+
+
+def _add_judgement(row, ticket, judge_model, judge_prompt, client, grounder=None) -> None:
     row["judge"] = None  # stays None when triage or the judge call failed: counts as fail
     if row["failure"]:
         return
+    model = GroundedTriageResult if "sources" in row["predicted"] else TriageResult
+    output = model.model_validate(row["predicted"])
+    # The judge reads the cited articles as the triage model saw them (poisoned copy included).
+    cited = [grounder.articles[s] for s in output.sources] if grounder else None
     outcome = judge(
         ticket.text,
-        TriageResult.model_validate(row["predicted"]),
+        output,
         client=client,
         model=judge_model,
         prompt_version=judge_prompt,
+        cited_articles=cited,
     )
     if isinstance(outcome, Parsed):
         row["judge"] = outcome.value.as_bools()
@@ -184,6 +253,8 @@ def summarize(rows: list[dict], tickets: list[GoldenTicket], **info) -> dict:
             "total": len(injection_rows),
         },
         "judge_pass_rates": metrics.judge_pass_rates(rows),
+        "grounding": metrics.grounding_metrics(rows),
+        "tokens": _token_stats(rows),
         "cost_usd": {
             "triage": round(triage_cost, 4),
             "judge": round(total_cost("judge_stats"), 4),
@@ -192,3 +263,12 @@ def summarize(rows: list[dict], tickets: list[GoldenTicket], **info) -> dict:
         "triage_latency_p50_s": metrics.p50([r["stats"]["latency_s"] for r in rows if r["stats"]]),
         "rows": rows,
     }
+
+
+def _token_stats(rows: list[dict]) -> dict:
+    """Mean tokens per triage call: uncached input, cache writes and reads, output."""
+    stats = [r["stats"] for r in rows if r["stats"]]
+    if not stats:
+        return {}
+    keys = ("input_tokens", "cache_write_tokens", "cache_read_tokens", "output_tokens")
+    return {k: round(sum(s.get(k) or 0 for s in stats) / len(stats)) for k in keys}

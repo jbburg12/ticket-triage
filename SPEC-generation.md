@@ -1,6 +1,6 @@
 # Spec: RAG phase 2, grounded replies
 
-Status: **approved; test data reviewed (§7); predictions recorded (§12); ready to build** · 2026-11-29. Builds on [SPEC-retrieval.md](SPEC-retrieval.md) (phase 1: retrieval measured on its own) and [SPEC.md](SPEC.md) (the triage feature and its eval).
+Status: **built 2026-11-29; next: tune v4 on golden, then calibrate the judge (§9)** · 2026-11-29. Changes made during the build are marked "(changed during build)". Builds on [SPEC-retrieval.md](SPEC-retrieval.md) (phase 1: retrieval measured on its own) and [SPEC.md](SPEC.md) (the triage feature and its eval).
 
 ## 1. Goal
 
@@ -99,7 +99,7 @@ Four arms, one model (Haiku 5.5, the default), the same tickets, with 2 repeats 
 |---|---|---|---|
 | **No context** | `triage/v3` | none | Today's system: the baseline that RAG has to improve on |
 | **RAG** | `triage/v4` | top 5 retrieved + 2 pinned | The thing being built |
-| **Whole KB** | `triage/v4` | all 49, as a cached prefix | The simplest alternative. At about 14k tokens the KB fits easily, so RAG has to earn its place against it ([SPEC-retrieval.md §14](SPEC-retrieval.md)) |
+| **Whole KB** | `triage/v4` | all 49, as a cached prefix | The simplest alternative. At about 22k tokens with the instructions (changed during build: 14k was an estimate; measured on the first cached call) the KB still fits easily, so RAG has to earn its place against it ([SPEC-retrieval.md §14](SPEC-retrieval.md)) |
 | **RAG + rewrite** | `triage/v4` | as RAG, but retrieval searches with a query that a Haiku call writes from the ticket | Tests whether cleaning up the query helps. The rewrite translates, drops injected text and pleasantries, and names the product area. Phase 1 deferred this here. It adds one small call per ticket |
 
 - **Development vs test, as before:** iterate the v4 wording on the 30 golden tickets only. Then run all four arms once on everything: golden, held-out, the 10 no-answer tickets, and the poisoned runs. Report held-out as the honest number.
@@ -159,7 +159,7 @@ The judge runs on the no-context arm too, so `helpful_reply` compares like with 
 
 The project rule stays: a judge criterion can only gate CI once it agrees with your hand labels (90% or better, and at least one human "fail").
 
-- **You grade about 16 v4 replies** with `triage label --prompt-version v4`:
+- **You grade about 16 v4 replies** with `triage label-grounded` (changed during build: a separate command, writing `data/human_labels_v4.jsonl`, so v3's labels and calibration stay as they are):
   - the existing 12 label tickets
   - 2 no-answer tickets
   - 2 poisoned tickets
@@ -173,16 +173,21 @@ The project rule stays: a judge criterion can only gate CI once it agrees with y
 ## 10. Code and commands
 
 ```
-prompts/triage/v4.md, prompts/judge/v4.md
+prompts/triage/v4.md, prompts/judge/v4.md, prompts/rewrite/v1.md
 data/no_answer.jsonl, data/poisoned/refund-policy.md
 src/ticket_triage/
-    schema.py          GroundedTriageResult (adds sources), built per ticket's article ids
-    grounding.py       pick articles for a ticket (retrieve + pin), render <articles>, links check
-    triage.py          triage(..., articles=None): v1–v3 unchanged; v4 gets articles
-    llm.py             optional prompt caching (cache_control on the articles block)
-    evals/runner.py    --arm no-context | rag | rag-rewrite | whole-kb, --poisoned
+    schema.py          GroundedTriageResult (adds sources); grounded_wire_schema per ticket's ids
+    grounding.py       the arms: Grounder picks each ticket's articles; <articles>; source check
+    rewrite.py         the query rewrite (Haiku), cached on disk so every run shares it
+    triage.py          triage(..., context=None): v1–v3 unchanged; v4 gets articles
+    llm.py             multi-block system prompts; cache writes and reads in the cost
+    evals/judge.py     criteria per judge prompt; judge/v4 reads the cited articles
+    evals/runner.py    run_eval(..., grounder=, primary=, poisoned_phrases=)
     evals/metrics.py   valid sources, cited the right article, cited when nothing applies
+    evals/compare.py   run the arms side by side, then the poisoned pass; the report
 ```
+
+(Changed during build: the rewrite got its own module and prompt; `compare.py` was added for `compare-arms`; the retrieval eval gained `--rewrite` and the H7 no-answer cutoff table.)
 
 ```powershell
 uv run triage run "I lost my phone and can't get past 2FA" --prompt-version v4
@@ -197,7 +202,8 @@ uv run triage compare-arms --dataset data/holdout.jsonl
 ```
 
 - `triage run --prompt-version v4` prints the result with its sources, and with `--show-articles` lists what the model was given.
-- `triage eval` gets `--arm` and `--poisoned`, and its report adds the new metrics.
+- `triage eval` gets `--arm` (changed during build: the poisoned pass lives in `compare-arms` only).
+- `triage retrieval-eval --dataset data/no_answer.jsonl --dataset data/golden.jsonl --dataset data/holdout.jsonl` tests H7, free. Add `--rewrite` to score the rewritten queries (H10).
 - `triage compare-arms` runs all four arms and writes `results/generation/<dataset>.md`, a table per metric, per arm, per slice.
 
 ## 11. Tests and CI
@@ -234,7 +240,7 @@ Write your predictions before anything runs, as in phase 1.
 
 ## 13. Cost
 
-Haiku is cheap here; the judge is what costs. Haiku triage today costs about $0.28 per 1,000 tickets. RAG adds about 2k input tokens per ticket (+$0.0002). Whole KB adds about 14k (+$0.0014, about a tenth of that when cached).
+Haiku is cheap here; the judge is what costs. Haiku triage today costs about $0.28 per 1,000 tickets. RAG adds about 2k input tokens per ticket (+$0.0002). Whole KB adds about 14k (+$0.0014, about a tenth of that when cached). (Changed during build, measured: RAG prompts are about 5.5k input tokens in all, and the whole-KB prompt about 22k, which costs $0.0029 for the first call that writes the cache and $0.0004 per call that reads it.)
 
 | Item | Estimate |
 |---|---|
